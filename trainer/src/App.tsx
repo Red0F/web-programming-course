@@ -36,6 +36,7 @@ const TRAINING_SET_ID = "web-basics";
 type LoadState =
   | { kind: "loading" }
   | { kind: "ready" }
+  | { kind: "missing"; message: string }
   | { kind: "error"; message: string };
 
 type SaveAction = "save" | "clear";
@@ -244,12 +245,20 @@ export default function App() {
         } catch (error) {
           if (error instanceof ApiRequestError && error.status === 404) {
             removeAttemptId();
-            setNotice(
-              "Сервер не нашёл сохранённую попытку. Создана новая."
-            );
-          } else {
-            throw error;
+            setAttemptId(null);
+            setAttemptStatus("in-progress");
+            setAnswers([]);
+            setServerAnswers([]);
+            setResult(null);
+            setLoadState({
+              kind: "missing",
+              message:
+                "Сервер не нашёл сохранённую попытку. Скорее всего, сервер был перезапущен, а попытки хранятся только в памяти. Подтверждённое состояние восстановить нельзя.",
+            });
+            return;
           }
+
+          throw error;
         }
       }
 
@@ -633,7 +642,28 @@ export default function App() {
         <header>
           <h1>Тренажёр</h1>
         </header>
-        <p role="status">Загрузка набора и попытки...</p>
+        <p role="status">Загрузка модуля и попытки...</p>
+      </main>
+    );
+  }
+
+  if (loadState.kind === "missing") {
+    return (
+      <main>
+        <header>
+          <h1>Тренажёр</h1>
+        </header>
+
+        <div className="request-error" role="alert">
+          <p>{loadState.message}</p>
+          <div className="request-actions">
+            <button type="button" onClick={() => void load("new")}>
+              Начать новую попытку
+            </button>
+          </div>
+        </div>
+
+        {demoControls}
       </main>
     );
   }
@@ -642,7 +672,7 @@ export default function App() {
     const message =
       loadState.kind === "error"
         ? loadState.message
-        : "Набор заданий не получен.";
+        : "Модуль заданий не получен.";
 
     return (
       <main>
