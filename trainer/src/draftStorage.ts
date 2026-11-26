@@ -2,6 +2,7 @@
 import type { Draft } from "./attempt";
 
 export const DRAFT_STORAGE_KEY = "trainer.attempt.v1";
+export const ATTEMPT_ID_STORAGE_KEY = "trainer.attemptId.v1";
 
 export type StorageResult<T = void> =
   | { ok: true; value: T }
@@ -37,5 +38,21 @@ export function writeDraft(draft: Draft): StorageResult {
 export function removeDraft(): StorageResult {
   return useStorage(storage => {
     storage.removeItem(DRAFT_STORAGE_KEY);
+  });
+}
+
+export function readAttemptId(): StorageResult<string | null> {
+  return useStorage(storage => storage.getItem(ATTEMPT_ID_STORAGE_KEY));
+}
+
+export function writeAttemptId(attemptId: string): StorageResult {
+  return useStorage(storage => {
+    storage.setItem(ATTEMPT_ID_STORAGE_KEY, attemptId);
+  });
+}
+
+export function removeAttemptId(): StorageResult {
+  return useStorage(storage => {
+    storage.removeItem(ATTEMPT_ID_STORAGE_KEY);
   });
 }

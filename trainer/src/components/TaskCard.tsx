@@ -6,6 +6,8 @@ type TaskCardProps = {
   onAnswerChange?: (answer: Answer) => void;
   onClearAnswer?: () => void;
   readOnly?: boolean;
+  showClear?: boolean;
+  clearDisabled?: boolean;
 };
 
 export function TaskCard({
@@ -14,6 +16,8 @@ export function TaskCard({
   onAnswerChange,
   onClearAnswer,
   readOnly = false,
+  showClear = !readOnly,
+  clearDisabled = false,
 }: TaskCardProps) {
   const handleSingleChoiceChange = (optionId: string) => {
     if (readOnly || !onAnswerChange) {
@@ -75,12 +79,12 @@ export function TaskCard({
           />
         </div>
       )}
-      {!readOnly && onClearAnswer && (
+      {showClear && onClearAnswer && (
         <div className="task-actions">
           <button
             type="button"
             onClick={onClearAnswer}
-            disabled={answer === undefined}
+            disabled={answer === undefined || clearDisabled}
           >
             Сбросить ответ
           </button>

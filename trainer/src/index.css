@@ -115,3 +115,113 @@ h1 {
   font: inherit;
   cursor: pointer;
 }
+
+.muted {
+  opacity: 0.75;
+  font-size: 0.9rem;
+}
+
+.task-options {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.task-option {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.task-text textarea {
+  width: 100%;
+  padding: 0.5rem;
+  font: inherit;
+}
+
+.request-actions {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 1rem;
+}
+
+.request-actions button,
+.request-error button {
+  font: inherit;
+  cursor: pointer;
+}
+
+.request-error {
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid #b00020;
+  border-radius: 0.5rem;
+}
+
+.request-error p,
+.request-error ul {
+  margin: 0;
+}
+
+.request-error ul {
+  margin-top: 0.5rem;
+  padding-left: 1.25rem;
+}
+
+.request-error button {
+  margin-top: 0.5rem;
+}
+
+.status-ok {
+  color: #1b7f3b;
+}
+
+.status-warning {
+  color: #9a6700;
+}
+
+.result-summary {
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 1px solid currentColor;
+  border-radius: 0.5rem;
+}
+
+.result-summary h2 {
+  margin-top: 0;
+}
+
+.result-status {
+  font-weight: 600;
+}
+
+.result-status--correct {
+  color: #1b7f3b;
+}
+
+.result-status--incorrect {
+  color: #b00020;
+}
+
+.result-status--unanswered {
+  opacity: 0.75;
+}
+
+.result-status--pending-review {
+  color: #9a6700;
+}
+
+.demo-controls {
+  margin-top: 2rem;
+  font-size: 0.9rem;
+}
+
+.demo-controls summary {
+  cursor: pointer;
+}
+
+.demo-controls p {
+  margin: 0.5rem 0 0;
+  opacity: 0.75;
+}

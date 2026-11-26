@@ -1,396 +1,904 @@
-import { useEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   countProgress,
   findAnswer,
+  findTask,
   isAnswerFilled,
   type Answer,
+  type Task,
   type TaskId,
+  type TrainingSet,
 } from "./domain";
-import { trainingSet } from "./set";
 import { TaskCard } from "./components/TaskCard";
 import {
-  createAttemptReducer,
-  createInitialDraft,
-  parseDraft,
-} from "./attempt";
+  ApiRequestError,
+  createAttempt,
+  deleteAnswer,
+  fetchSet,
+  getAttempt,
+  getResult,
+  putAnswer,
+  setDemoFailEnabled,
+  submitAttempt,
+  toApiMessage,
+  type RemoteAttempt,
+  type RemoteResult,
+  type RemoteResultItem,
+} from "./api";
 import {
-  readDraftRaw,
-  removeDraft,
-  writeDraft,
+  readAttemptId,
+  removeAttemptId,
+  writeAttemptId,
 } from "./draftStorage";
 
-const attemptReducer = createAttemptReducer(trainingSet.tasks);
+const TRAINING_SET_ID = "web-basics";
 
-type StorageNotice = {
-  text: string;
-  canReset: boolean;
-};
+type LoadState =
+  | { kind: "loading" }
+  | { kind: "ready" }
+  | { kind: "error"; message: string };
+
+type SaveAction = "save" | "clear";
+
+type SaveState =
+  | { kind: "idle" }
+  | { kind: "saving"; taskId: TaskId; action: SaveAction }
+  | { kind: "saved"; taskId: TaskId; action: SaveAction }
+  | { kind: "error"; taskId: TaskId; action: SaveAction; message: string };
+
+type SubmitState =
+  | { kind: "idle" }
+  | { kind: "submitting" }
+  | { kind: "error"; message: string };
+
+type View = "editing" | "review";
+
+function normalizeAnswer(answer: Answer | undefined): Answer | undefined {
+  if (!answer) {
+    return undefined;
+  }
+
+  if (answer.kind === "short-text") {
+    return answer.text.trim() === "" ? undefined : answer;
+  }
+
+  return answer.optionId.trim() === "" ? undefined : answer;
+}
+
+function answersEqual(
+  left: Answer | undefined,
+  right: Answer | undefined
+): boolean {
+  const normalizedLeft = normalizeAnswer(left);
+  const normalizedRight = normalizeAnswer(right);
+
+  if (!normalizedLeft || !normalizedRight) {
+    return normalizedLeft === normalizedRight;
+  }
+
+  if (
+    normalizedLeft.kind === "single-choice" &&
+    normalizedRight.kind === "single-choice"
+  ) {
+    return normalizedLeft.optionId === normalizedRight.optionId;
+  }
+
+  if (
+    normalizedLeft.kind === "short-text" &&
+    normalizedRight.kind === "short-text"
+  ) {
+    return normalizedLeft.text === normalizedRight.text;
+  }
+
+  return false;
+}
+
+function replaceAnswer(
+  answers: readonly Answer[],
+  taskId: TaskId,
+  next: Answer | undefined
+): Answer[] {
+  const rest = answers.filter(answer => answer.taskId !== taskId);
+  return next ? [...rest, next] : rest;
+}
+
+function formatAnswer(task: Task, answer: Answer | undefined): string {
+  const normalized = normalizeAnswer(answer);
+
+  if (!normalized) {
+    return "Нет ответа";
+  }
+
+  if (
+    normalized.kind === "single-choice" &&
+    task.kind === "single-choice"
+  ) {
+    const option = task.options.find(item => item.id === normalized.optionId);
+    return option ? option.label : normalized.optionId;
+  }
+
+  if (normalized.kind === "short-text") {
+    return normalized.text;
+  }
+
+  return "Нет ответа";
+}
+
+function resultStatusLabel(status: RemoteResultItem["status"]): string {
+  switch (status) {
+    case "correct":
+      return "Верно";
+    case "incorrect":
+      return "Неверно";
+    case "unanswered":
+      return "Нет ответа";
+    case "pending-review":
+      return "Ожидает проверки";
+  }
+}
+
+function scoreLabel(score: number | null, maxScore: number): string {
+  return score === null ? "Ожидает проверки" : `${score} / ${maxScore}`;
+}
 
 export default function App() {
-  const [state, dispatch] = useReducer(
-    attemptReducer,
-    trainingSet,
-    createInitialDraft
-  );
+  const [trainingSet, setTrainingSet] = useState<TrainingSet | null>(null);
+  const [attemptId, setAttemptId] = useState<string | null>(null);
+  const [attemptStatus, setAttemptStatus] = useState<
+    "in-progress" | "submitted"
+  >("in-progress");
 
-  const [storageReady, setStorageReady] = useState(false);
-  const [storageNotice, setStorageNotice] =
-    useState<StorageNotice | null>(null);
+  const [serverAnswers, setServerAnswers] = useState<Answer[]>([]);
+  const [answers, setAnswers] = useState<Answer[]>([]);
+  const [currentTaskId, setCurrentTaskId] = useState<TaskId | null>(null);
+  const [view, setView] = useState<View>("editing");
 
-  const skipPersistRef = useRef(true);
-  const didReadRef = useRef(false);
-  const draftBlockedRef = useRef(false);
-
-  // Чтение и проверка черновика
-  useEffect(() => {
-    if (didReadRef.current) return;
-    didReadRef.current = true;
-
-    const result = readDraftRaw();
-
-    if (!result.ok) {
-      setStorageNotice({
-        text: "Не удалось прочитать черновик из localStorage. Ввод продолжается в этой вкладке.",
-        canReset: false,
-      });
-      setStorageReady(true);
-      return;
-    }
-
-    if (result.value === null) {
-      setStorageReady(true);
-      return;
-    }
-
-    const validation = parseDraft(result.value, trainingSet);
-
-    if (validation.kind === "invalid") {
-      // Запрещаем автоматическую перезапись повреждённых данных
-      draftBlockedRef.current = true;
-
-      setStorageNotice({
-        text: `${validation.message} Сохранение приостановлено до явного сброса.`,
-        canReset: true,
-      });
-
-      setStorageReady(true);
-      return;
-    }
-
-    dispatch({ type: "restored", draft: validation.draft });
-    setStorageReady(true);
-  }, []);
-
-  // Сохранение черновика
-  useEffect(() => {
-    if (!storageReady || draftBlockedRef.current) return;
-
-    if (skipPersistRef.current) {
-      skipPersistRef.current = false;
-      return;
-    }
-
-    const result = writeDraft(state);
-
-    if (!result.ok) {
-      setStorageNotice(previous =>
-        previous?.canReset
-          ? previous
-          : {
-              text: "Не удалось сохранить черновик; ввод продолжается в этой вкладке.",
-              canReset: false,
-            }
-      );
-      return;
-    }
-
-    setStorageNotice(previous =>
-      previous?.canReset ? previous : null
-    );
-  }, [state, storageReady]);
-
-  const tasks = trainingSet.tasks;
-  const totalTasks = tasks.length;
-
-  const currentIndex = tasks.findIndex(
-    task => task.id === state.taskId
-  );
-
-  const safeIndex = Math.max(0, currentIndex);
-  const currentTask = tasks[safeIndex];
-
-  const currentAnswer = currentTask
-    ? findAnswer(state.answers, currentTask.id)
-    : undefined;
-
-  const progress = countProgress(trainingSet, state.answers);
-
-  const unfilledTasks = tasks.flatMap((task, index) => {
-    const answer = findAnswer(state.answers, task.id);
-
-    return !answer || !isAnswerFilled(answer)
-      ? [`${index + 1}. ${task.prompt}`]
-      : [];
+  const [loadState, setLoadState] = useState<LoadState>({ kind: "loading" });
+  const [saveState, setSaveState] = useState<SaveState>({ kind: "idle" });
+  const [submitState, setSubmitState] = useState<SubmitState>({
+    kind: "idle",
   });
 
-  // Общий обработчик сброса одного ответа.
-  // Его вызывают и кнопка в TaskCard, и кнопки в обзоре ответов.
-  const handleClearAnswer = (taskId: TaskId) => {
-    dispatch({
-      type: "answerCleared",
-      taskId,
+  const [result, setResult] = useState<RemoteResult | null>(null);
+  const [resultError, setResultError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [demoFail, setDemoFail] = useState(false);
+
+  const didLoadRef = useRef(false);
+
+  useEffect(() => {
+    setDemoFailEnabled(demoFail);
+  }, [demoFail]);
+
+  const applyAttempt = async (
+    remoteSet: TrainingSet,
+    attempt: RemoteAttempt
+  ) => {
+    setAttemptId(attempt.id);
+    setAttemptStatus(attempt.status);
+    setServerAnswers(attempt.answers);
+    setAnswers(attempt.answers);
+    setView("editing");
+    setSaveState({ kind: "idle" });
+    setSubmitState({ kind: "idle" });
+    setResult(null);
+    setResultError(null);
+
+    setCurrentTaskId(previous => {
+      if (previous && remoteSet.tasks.some(task => task.id === previous)) {
+        return previous;
+      }
+
+      const firstUnanswered = remoteSet.tasks.find(
+        task => normalizeAnswer(findAnswer(attempt.answers, task.id)) === undefined
+      );
+
+      return (firstUnanswered ?? remoteSet.tasks[0])?.id ?? null;
+    });
+
+    if (attempt.status === "submitted") {
+      try {
+        const remoteResult = await getResult(attempt.id);
+        setResult(remoteResult);
+      } catch (error) {
+        setResultError(toApiMessage(error));
+      }
+    }
+
+    setLoadState({ kind: "ready" });
+  };
+
+  const load = async (mode: "restore" | "new") => {
+    setLoadState({ kind: "loading" });
+    setNotice(null);
+    setResult(null);
+    setResultError(null);
+    setSubmitState({ kind: "idle" });
+    setSaveState({ kind: "idle" });
+    setView("editing");
+
+    try {
+      const remoteSet = await fetchSet(TRAINING_SET_ID);
+      setTrainingSet(remoteSet);
+
+      let storedId: string | null = null;
+
+      if (mode === "restore") {
+        const stored = readAttemptId();
+
+        if (!stored.ok) {
+          setNotice(
+            "Не удалось прочитать идентификатор попытки из localStorage. Будет создана новая попытка."
+          );
+        } else if (stored.value) {
+          storedId = stored.value;
+        }
+      }
+
+      if (storedId) {
+        try {
+          const attempt = await getAttempt(storedId);
+          await applyAttempt(remoteSet, attempt);
+          setNotice("Попытка восстановлена с сервера.");
+          return;
+        } catch (error) {
+          if (error instanceof ApiRequestError && error.status === 404) {
+            removeAttemptId();
+            setNotice(
+              "Сервер не нашёл сохранённую попытку. Создана новая."
+            );
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      const attempt = await createAttempt(TRAINING_SET_ID);
+      const stored = writeAttemptId(attempt.id);
+
+      if (!stored.ok) {
+        setNotice(
+          "Не удалось сохранить идентификатор попытки. После перезагрузки будет создана новая."
+        );
+      }
+
+      await applyAttempt(remoteSet, attempt);
+    } catch (error) {
+      setLoadState({ kind: "error", message: toApiMessage(error) });
+    }
+  };
+
+  useEffect(() => {
+    if (didLoadRef.current) {
+      return;
+    }
+
+    didLoadRef.current = true;
+    void load("restore");
+    // Загрузка нужна ровно один раз при монтировании.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const tasks = trainingSet?.tasks ?? [];
+  const currentIndex = currentTaskId
+    ? tasks.findIndex(task => task.id === currentTaskId)
+    : -1;
+  const safeIndex = currentIndex >= 0 ? currentIndex : 0;
+  const currentTask = tasks[safeIndex];
+  const currentAnswer = currentTask
+    ? findAnswer(answers, currentTask.id)
+    : undefined;
+  const currentServerAnswer = currentTask
+    ? findAnswer(serverAnswers, currentTask.id)
+    : undefined;
+
+  const progress = trainingSet
+    ? countProgress(trainingSet, answers)
+    : { filled: 0, total: 0 };
+
+  const isSaving = saveState.kind === "saving";
+  const savingTaskId = isSaving ? saveState.taskId : null;
+  const currentDirty = currentTask
+    ? !answersEqual(currentAnswer, currentServerAnswer)
+    : false;
+
+  const canSaveCurrent = Boolean(
+    currentTask &&
+      currentAnswer &&
+      isAnswerFilled(currentAnswer) &&
+      currentDirty &&
+      !isSaving &&
+      attemptStatus === "in-progress"
+  );
+
+  const dirtyTasks = tasks.filter(
+    task =>
+      !answersEqual(
+        findAnswer(answers, task.id),
+        findAnswer(serverAnswers, task.id)
+      )
+  );
+
+  const unfilledTasks = tasks.filter(task => {
+    const answer = findAnswer(answers, task.id);
+    return !answer || !isAnswerFilled(answer);
+  });
+
+  const hasUnsavedChanges = dirtyTasks.length > 0;
+  const canSubmit =
+    !hasUnsavedChanges &&
+    !isSaving &&
+    saveState.kind !== "error" &&
+    submitState.kind !== "submitting";
+
+  const moveTo = (index: number) => {
+    if (index < 0 || index >= tasks.length) {
+      return;
+    }
+
+    setCurrentTaskId(tasks[index].id);
+  };
+
+  const handleAnswerChange = (answer: Answer) => {
+    if (attemptStatus !== "in-progress") {
+      return;
+    }
+
+    setAnswers(previous => {
+      const exists = previous.some(item => item.taskId === answer.taskId);
+      return exists
+        ? previous.map(item =>
+            item.taskId === answer.taskId ? answer : item
+          )
+        : [...previous, answer];
+    });
+
+    setSaveState(previous => {
+      if (
+        previous.kind !== "idle" &&
+        previous.taskId === answer.taskId
+      ) {
+        return { kind: "idle" };
+      }
+
+      return previous;
     });
   };
 
-  // Переход между заданиями
-  const moveTo = (index: number) => {
-    if (index >= 0 && index < totalTasks) {
-      dispatch({
-        type: "moved",
-        taskId: tasks[index].id,
+  const performSave = async (taskId: TaskId, answer: Answer) => {
+    if (!attemptId) {
+      setSaveState({
+        kind: "error",
+        taskId,
+        action: "save",
+        message: "Попытка ещё не создана.",
+      });
+      return;
+    }
+
+    setSaveState({ kind: "saving", taskId, action: "save" });
+
+    try {
+      const updated = await putAnswer(attemptId, answer);
+      setServerAnswers(updated.answers);
+      setAnswers(previous => {
+        const localNow = findAnswer(previous, taskId);
+
+        if (!answersEqual(localNow, answer)) {
+          return previous;
+        }
+
+        return replaceAnswer(
+          previous,
+          taskId,
+          findAnswer(updated.answers, taskId)
+        );
+      });
+      setSaveState({ kind: "saved", taskId, action: "save" });
+    } catch (error) {
+      setSaveState({
+        kind: "error",
+        taskId,
+        action: "save",
+        message: toApiMessage(error),
       });
     }
   };
 
-  // Промежуточная проверка ответов
-  const handleReview = () => {
-    dispatch({ type: "reviewed" });
+  const performClear = async (taskId: TaskId) => {
+    if (!attemptId) {
+      setSaveState({
+        kind: "error",
+        taskId,
+        action: "clear",
+        message: "Попытка ещё не создана.",
+      });
+      return;
+    }
+
+    setSaveState({ kind: "saving", taskId, action: "clear" });
+
+    try {
+      const updated = await deleteAnswer(attemptId, taskId);
+      setServerAnswers(updated.answers);
+      setAnswers(previous =>
+        previous.filter(answer => answer.taskId !== taskId)
+      );
+      setSaveState({ kind: "saved", taskId, action: "clear" });
+    } catch (error) {
+      setSaveState({
+        kind: "error",
+        taskId,
+        action: "clear",
+        message: toApiMessage(error),
+      });
+    }
   };
 
-  // Возврат к редактированию с экрана проверки
-  const handleReturn = () => {
-    dispatch({ type: "returned" });
+  const handleSaveCurrent = () => {
+    if (!currentTask || !currentAnswer || !isAnswerFilled(currentAnswer)) {
+      return;
+    }
+
+    void performSave(currentTask.id, currentAnswer);
   };
 
-  // Подтверждение ответов и переход в submitted
-  const handleConfirm = () => {
-    dispatch({ type: "submitted" });
+  const handleClear = (taskId: TaskId) => {
+    if (attemptStatus !== "in-progress" || isSaving) {
+      return;
+    }
+
+    const serverAnswer = findAnswer(serverAnswers, taskId);
+
+    if (!serverAnswer) {
+      setAnswers(previous =>
+        previous.filter(answer => answer.taskId !== taskId)
+      );
+      setSaveState({ kind: "idle" });
+      return;
+    }
+
+    void performClear(taskId);
   };
 
-  // Общий обработчик полного сброса.
-  // Его вызывают две разные по смыслу кнопки:
-  // «Сбросить черновик и начать заново» на экране проверки
-  // и «Начать новую попытку» на экране завершённой попытки.
-  const handleReset = () => {
-    const result = removeDraft();
+  const retrySave = () => {
+    if (saveState.kind !== "error") {
+      return;
+    }
 
-    // Разрешаем сохранение только после явного сброса
-    draftBlockedRef.current = false;
-    skipPersistRef.current = true;
+    if (saveState.action === "save") {
+      const answer = findAnswer(answers, saveState.taskId);
+      if (answer && isAnswerFilled(answer)) {
+        void performSave(saveState.taskId, answer);
+      }
+      return;
+    }
 
-    dispatch({
-      type: "reset",
-      draft: createInitialDraft(trainingSet),
-    });
-
-    setStorageReady(true);
-
-    setStorageNotice(
-      result.ok
-        ? null
-        : {
-            text: "Не удалось удалить старый черновик, но новая попытка уже начата.",
-            canReset: false,
-          }
-    );
+    void performClear(saveState.taskId);
   };
 
-  const storageBanner = storageNotice && (
-    <div
-      className="storage-notice storage-notice--warning"
-      role="status"
-    >
-      <p>{storageNotice.text}</p>
+  const handleSubmit = async () => {
+    if (!attemptId || submitState.kind === "submitting") {
+      return;
+    }
 
-      {storageNotice.canReset && (
-        <button type="button" onClick={handleReset}>
-          Сбросить черновик
-        </button>
-      )}
+    if (isSaving) {
+      setSubmitState({
+        kind: "error",
+        message: "Дождитесь завершения текущего запроса.",
+      });
+      return;
+    }
+
+    if (saveState.kind === "error") {
+      setSubmitState({
+        kind: "error",
+        message:
+          "Сначала устраните ошибку сохранения: повторите запрос или измените ответ.",
+      });
+      return;
+    }
+
+    if (hasUnsavedChanges) {
+      setSubmitState({
+        kind: "error",
+        message: "Сначала сохраните изменённые ответы.",
+      });
+      return;
+    }
+
+    if (unfilledTasks.length > 0) {
+      const confirmed = window.confirm(
+        `Незаполненных заданий: ${unfilledTasks.length}. Отправить попытку?`
+      );
+
+      if (!confirmed) {
+        return;
+      }
+    }
+
+    setSubmitState({ kind: "submitting" });
+
+    try {
+      const remoteResult = await submitAttempt(attemptId);
+      setResult(remoteResult);
+      setAttemptStatus("submitted");
+      setView("editing");
+      setSubmitState({ kind: "idle" });
+      setSaveState({ kind: "idle" });
+    } catch (error) {
+      if (error instanceof ApiRequestError && error.status === 409) {
+        try {
+          const remoteResult = await getResult(attemptId);
+          setResult(remoteResult);
+          setAttemptStatus("submitted");
+          setView("editing");
+          setSubmitState({ kind: "idle" });
+          return;
+        } catch (resultLoadError) {
+          setSubmitState({
+            kind: "error",
+            message: toApiMessage(resultLoadError),
+          });
+          return;
+        }
+      }
+
+      setSubmitState({
+        kind: "error",
+        message: toApiMessage(error),
+      });
+    }
+  };
+
+  const loadResult = async () => {
+    if (!attemptId) {
+      return;
+    }
+
+    setResultError(null);
+
+    try {
+      const remoteResult = await getResult(attemptId);
+      setResult(remoteResult);
+    } catch (error) {
+      setResultError(toApiMessage(error));
+    }
+  };
+
+  const handleNewAttempt = () => {
+    void load("new");
+  };
+
+  const noticeBanner = notice && (
+    <div className="storage-notice" role="status">
+      <p>{notice}</p>
+      <button type="button" onClick={() => setNotice(null)}>
+        Скрыть
+      </button>
     </div>
   );
 
-  // Пустой набор заданий
-  if (totalTasks === 0) {
+  const demoControls = (
+    <details className="demo-controls">
+      <summary>Проверка ошибок</summary>
+      <label>
+        <input
+          type="checkbox"
+          checked={demoFail}
+          onChange={event => setDemoFail(event.target.checked)}
+        />{" "}
+        Имитировать ошибку сервера (X-Demo-Fail: 1)
+      </label>
+      <p>
+        Включите, затем сохраните ответ или отправьте попытку. После ошибки
+        выключите режим и нажмите «Повторить».
+      </p>
+    </details>
+  );
+
+  const renderSaveFeedback = (taskId: TaskId) => {
+    if (saveState.kind === "saved" && saveState.taskId === taskId) {
+      return (
+        <p className="status-ok" role="status">
+          {saveState.action === "save"
+            ? "Ответ сохранён на сервере."
+            : "Ответ удалён с сервера."}
+        </p>
+      );
+    }
+
+    if (saveState.kind === "error" && saveState.taskId === taskId) {
+      return (
+        <div className="request-error" role="alert">
+          <p>
+            {saveState.action === "save"
+              ? "Не удалось сохранить ответ"
+              : "Не удалось удалить ответ"}
+            : {saveState.message}
+          </p>
+          <button type="button" onClick={retrySave} disabled={isSaving}>
+            Повторить
+          </button>
+        </div>
+      );
+    }
+
+    return null;
+  };
+
+  if (loadState.kind === "loading") {
     return (
       <main>
-        {storageBanner}
-
         <header>
-          <h1>{trainingSet.title}</h1>
-          <p>Заданий в наборе: 0</p>
+          <h1>Тренажёр</h1>
         </header>
-
-        <p>В наборе нет заданий.</p>
+        <p role="status">Загрузка набора и попытки...</p>
       </main>
     );
   }
 
-  // Проверка ответов или завершённая попытка
-  if (state.status === "review" || state.status === "submitted") {
+  if (loadState.kind === "error" || !trainingSet) {
+    const message =
+      loadState.kind === "error"
+        ? loadState.message
+        : "Набор заданий не получен.";
+
     return (
       <main>
-        {storageBanner}
+        <header>
+          <h1>Тренажёр</h1>
+        </header>
+
+        <div className="request-error" role="alert">
+          <p>Не удалось загрузить данные: {message}</p>
+          <div className="request-actions">
+            <button type="button" onClick={() => void load("restore")}>
+              Повторить
+            </button>
+            <button type="button" onClick={() => void load("new")}>
+              Создать новую попытку
+            </button>
+          </div>
+        </div>
+
+        {demoControls}
+      </main>
+    );
+  }
+
+  if (attemptStatus === "submitted") {
+    return (
+      <main>
+        {noticeBanner}
 
         <header>
           <h1>{trainingSet.title}</h1>
-          <p>
-            {state.status === "review"
-              ? "Проверка ответов"
-              : "Попытка завершена"}
-          </p>
+          <p>Попытка завершена</p>
+          {attemptId && <p className="muted">Попытка: {attemptId}</p>}
+        </header>
+
+        {resultError && !result ? (
+          <div className="request-error" role="alert">
+            <p>Не удалось получить результат: {resultError}</p>
+            <button type="button" onClick={() => void loadResult()}>
+              Повторить
+            </button>
+          </div>
+        ) : !result ? (
+          <p role="status">Загрузка результата...</p>
+        ) : (
+          <>
+            <section className="result-summary">
+              <h2>Результат</h2>
+              <p>
+                Статус:{" "}
+                {result.status === "graded"
+                  ? "Проверено"
+                  : "Ожидает проверки"}
+              </p>
+              <p>Баллы: {scoreLabel(result.score, result.maxScore)}</p>
+            </section>
+
+            <section>
+              <h2>Ответы</h2>
+
+              {result.items.map(item => {
+                const task = findTask(trainingSet, item.taskId);
+                const answer = findAnswer(serverAnswers, item.taskId);
+
+                return (
+                  <article key={item.taskId} className="task-card">
+                    <p className="muted">
+                      Тема: {task?.topic ?? "—"}
+                    </p>
+                    <h3>{task?.prompt ?? item.taskId}</h3>
+                    {task?.code !== undefined && <pre>{task.code}</pre>}
+                    <p>
+                      Ваш ответ:{" "}
+                      {task ? formatAnswer(task, answer) : "—"}
+                    </p>
+                    <p className={`result-status result-status--${item.status}`}>
+                      {resultStatusLabel(item.status)} ·{" "}
+                      {scoreLabel(item.score, item.maxScore)}
+                    </p>
+                    <p>{item.feedback}</p>
+                  </article>
+                );
+              })}
+            </section>
+          </>
+        )}
+
+        <div className="attempt-actions">
+          <button type="button" onClick={handleNewAttempt}>
+            Начать новую попытку
+          </button>
+        </div>
+
+        {demoControls}
+      </main>
+    );
+  }
+
+  if (view === "review") {
+    return (
+      <main>
+        {noticeBanner}
+
+        <header>
+          <h1>{trainingSet.title}</h1>
+          <p>Проверка ответов</p>
           <p>
             Прогресс: {progress.filled} / {progress.total}
           </p>
+          {attemptId && <p className="muted">Попытка: {attemptId}</p>}
         </header>
 
-        {state.status === "review" && unfilledTasks.length > 0 && (
+        {unfilledTasks.length > 0 && (
           <div className="review-warning" role="status">
             <p>Незаполненные задания:</p>
             <ul>
               {unfilledTasks.map(task => (
-                <li key={task}>{task}</li>
+                <li key={task.id}>{task.prompt}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {hasUnsavedChanges && (
+          <div className="request-error" role="alert">
+            <p>
+              Есть несохранённые изменения. Вернитесь к ответам и сохраните
+              их перед отправкой.
+            </p>
+            <ul>
+              {dirtyTasks.map(task => (
+                <li key={task.id}>{task.prompt}</li>
               ))}
             </ul>
           </div>
         )}
 
         <section>
-          <h2>Обзор ответов</h2>
+          <h2>Все ответы</h2>
 
           {tasks.map((task, index) => {
-            const answer = findAnswer(state.answers, task.id);
-            const filled =
-              answer !== undefined && isAnswerFilled(answer);
+            const answer = findAnswer(answers, task.id);
 
             return (
-              <article key={task.id} className="task-card">
-                <p>
-                  Задание {index + 1}. Тема: {task.topic}
-                </p>
-
-                <h3>{task.prompt}</h3>
-
-                {task.code !== undefined && (
-                  <pre>{task.code}</pre>
-                )}
-
-                {task.kind === "single-choice" ? (
-                  <div>
-                    <p>Варианты:</p>
-
-                    <ul>
-                      {task.options.map(option => {
-                        const selected =
-                          answer?.kind === "single-choice" &&
-                          answer.optionId === option.id;
-
-                        return (
-                          <li key={option.id}>
-                            {selected ? (
-                              <strong>
-                                {option.label} (выбрано)
-                              </strong>
-                            ) : (
-                              option.label
-                            )}
-                          </li>
-                        );
-                      })}
-                    </ul>
-
-                    {!filled && <p>Ответ не выбран.</p>}
-                  </div>
-                ) : (
-                  <div>
-                    <p>Ответ:</p>
-
-                    {filled && answer?.kind === "short-text" ? (
-                      <pre>{answer.text}</pre>
-                    ) : (
-                      <p>Ответ не заполнен.</p>
-                    )}
-                  </div>
-                )}
-
-                {state.status === "review" && (
-                  <div className="task-actions">
-                    <button
-                      type="button"
-                      onClick={() => handleClearAnswer(task.id)}
-                      disabled={answer === undefined}
-                    >
-                      Сбросить ответ
-                    </button>
-                  </div>
-                )}
-              </article>
+              <div key={task.id}>
+                <p className="muted">Задание {index + 1}</p>
+                <TaskCard
+                  task={task}
+                  answer={answer}
+                  readOnly
+                  showClear
+                  clearDisabled={isSaving}
+                  onClearAnswer={() => handleClear(task.id)}
+                />
+                {renderSaveFeedback(task.id)}
+              </div>
             );
           })}
         </section>
 
-        {state.status === "review" ? (
-          <div className="attempt-actions">
-            <button type="button" onClick={handleConfirm}>
-              Подтвердить ответы
-            </button>
-            <button type="button" onClick={handleReturn}>
-              Вернуться к ответам
-            </button>
-            <button type="button" onClick={handleReset}>
-              Сбросить черновик и начать заново
-            </button>
-          </div>
-        ) : (
-          <div className="attempt-actions">
-            <button type="button" onClick={handleReset}>
-              Начать новую попытку
+        {submitState.kind === "error" && (
+          <div className="request-error" role="alert">
+            <p>Не удалось отправить попытку: {submitState.message}</p>
+            <button
+              type="button"
+              onClick={() => void handleSubmit()}
+              disabled={!canSubmit}
+            >
+              Повторить
             </button>
           </div>
         )}
+
+        <div className="attempt-actions">
+          <button
+            type="button"
+            onClick={() => void handleSubmit()}
+            disabled={!canSubmit}
+          >
+            {submitState.kind === "submitting"
+              ? "Отправка..."
+              : "Отправить попытку"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setView("editing")}
+            disabled={submitState.kind === "submitting"}
+          >
+            Вернуться к ответам
+          </button>
+        </div>
+
+        {demoControls}
       </main>
     );
   }
 
-  // Основной экран
   return (
     <main>
-      {storageBanner}
+      {noticeBanner}
 
       <header>
         <h1>{trainingSet.title}</h1>
-
         <p>
-          Задание {safeIndex + 1} / {totalTasks}
+          Задание {safeIndex + 1} / {tasks.length}
         </p>
-
         <p>
           Прогресс: {progress.filled} / {progress.total}
         </p>
+        {attemptId && <p className="muted">Попытка: {attemptId}</p>}
       </header>
 
       {currentTask ? (
-        <TaskCard
-          task={currentTask}
-          answer={currentAnswer}
-          onAnswerChange={(answer: Answer) =>
-            dispatch({ type: "answerChanged", answer })
-          }
-          onClearAnswer={() => handleClearAnswer(currentTask.id)}
-          readOnly={false}
-        />
+        <>
+          <TaskCard
+            task={currentTask}
+            answer={currentAnswer}
+            onAnswerChange={handleAnswerChange}
+            onClearAnswer={() => handleClear(currentTask.id)}
+            clearDisabled={isSaving}
+            readOnly={savingTaskId === currentTask.id}
+          />
+
+          <div className="request-actions">
+            <button
+              type="button"
+              onClick={handleSaveCurrent}
+              disabled={!canSaveCurrent}
+            >
+              {savingTaskId === currentTask.id
+                ? "Сохранение..."
+                : "Сохранить ответ"}
+            </button>
+
+            {currentDirty && !isSaving && (
+              <span className="status-warning">
+                Есть несохранённые изменения
+              </span>
+            )}
+
+            {!currentDirty &&
+              currentAnswer &&
+              isAnswerFilled(currentAnswer) && (
+                <span className="status-ok">
+                  Ответ сохранён на сервере
+                </span>
+              )}
+          </div>
+
+          {renderSaveFeedback(currentTask.id)}
+        </>
       ) : (
         <p>Задание не найдено.</p>
       )}
 
-      <div
-        style={{
-          display: "flex",
-          gap: "0.5rem",
-          marginTop: "1rem",
-          flexWrap: "wrap",
-        }}
-      >
+      <div className="attempt-actions">
         <button
           type="button"
           onClick={() => moveTo(safeIndex - 1)}
@@ -399,7 +907,7 @@ export default function App() {
           Назад
         </button>
 
-        {safeIndex < totalTasks - 1 && (
+        {safeIndex < tasks.length - 1 && (
           <button
             type="button"
             onClick={() => moveTo(safeIndex + 1)}
@@ -408,10 +916,12 @@ export default function App() {
           </button>
         )}
 
-        <button type="button" onClick={handleReview}>
-          Просмотреть ответы
+        <button type="button" onClick={() => setView("review")}>
+          Проверить ответы
         </button>
       </div>
+
+      {demoControls}
     </main>
   );
 }
