@@ -74,6 +74,7 @@ export function TaskCard({
             value={shortTextValue}
             onChange={(e) => handleShortTextChange(e.target.value)}
             disabled={readOnly}
+            aria-label={task.prompt}
             placeholder="Введите ответ..."
             rows={4}
           />

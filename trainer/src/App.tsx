@@ -11,33 +11,22 @@ import {
 } from "./domain";
 import { TaskCard } from "./components/TaskCard";
 import {
+  ConnectionScreen,
+  type ConnectionInput,
+} from "./components/ConnectionScreen";
+import {
   ApiRequestError,
-  createAttempt,
-  deleteAnswer,
-  fetchSet,
-  getAttempt,
-  getResult,
-  putAnswer,
+  createApiClient,
   setDemoFailEnabled,
-  submitAttempt,
   toApiMessage,
+  type ApiClient,
+  type ApiClientConfig,
   type RemoteAttempt,
   type RemoteResult,
   type RemoteResultItem,
+  type SetSummary,
 } from "./api";
-import {
-  readAttemptId,
-  removeAttemptId,
-  writeAttemptId,
-} from "./draftStorage";
-
-const TRAINING_SET_ID = "web-basics";
-
-type LoadState =
-  | { kind: "loading" }
-  | { kind: "ready" }
-  | { kind: "missing"; message: string }
-  | { kind: "error"; message: string };
+import { normalizeApiBaseUrl } from "./connection";
 
 type SaveAction = "save" | "clear";
 
@@ -142,7 +131,45 @@ function scoreLabel(score: number | null, maxScore: number): string {
   return score === null ? "Ожидает проверки" : `${score} / ${maxScore}`;
 }
 
+function taskCountLabel(count: number): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+
+  if (mod10 === 1 && mod100 !== 11) {
+    return `${count} задание`;
+  }
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
+    return `${count} задания`;
+  }
+  return `${count} заданий`;
+}
+
+function trainingSetFromAttempt(
+  attempt: RemoteAttempt,
+  sets: SetSummary[]
+): TrainingSet {
+  const summary = sets.find(set => set.id === attempt.setId);
+
+  return {
+    id: attempt.setId,
+    title: summary?.title ?? attempt.setId,
+    tasks: attempt.tasks ?? [],
+  };
+}
+
 export default function App() {
+  const [connectedConfig, setConnectedConfig] =
+    useState<ApiClientConfig | null>(null);
+  const [availableSets, setAvailableSets] = useState<SetSummary[] | null>(
+    null
+  );
+  const [connectState, setConnectState] = useState<"idle" | "connecting">(
+    "idle"
+  );
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [startingSetId, setStartingSetId] = useState<string | null>(null);
+
   const [trainingSet, setTrainingSet] = useState<TrainingSet | null>(null);
   const [attemptId, setAttemptId] = useState<string | null>(null);
   const [attemptStatus, setAttemptStatus] = useState<
@@ -154,7 +181,6 @@ export default function App() {
   const [currentTaskId, setCurrentTaskId] = useState<TaskId | null>(null);
   const [view, setView] = useState<View>("editing");
 
-  const [loadState, setLoadState] = useState<LoadState>({ kind: "loading" });
   const [saveState, setSaveState] = useState<SaveState>({ kind: "idle" });
   const [submitState, setSubmitState] = useState<SubmitState>({
     kind: "idle",
@@ -162,18 +188,32 @@ export default function App() {
 
   const [result, setResult] = useState<RemoteResult | null>(null);
   const [resultError, setResultError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const [demoFail, setDemoFail] = useState(false);
 
-  const didLoadRef = useRef(false);
+  const clientRef = useRef<ApiClient | null>(null);
 
   useEffect(() => {
     setDemoFailEnabled(demoFail);
   }, [demoFail]);
 
+  const resetAttemptState = () => {
+    setTrainingSet(null);
+    setAttemptId(null);
+    setAttemptStatus("in-progress");
+    setServerAnswers([]);
+    setAnswers([]);
+    setCurrentTaskId(null);
+    setView("editing");
+    setSaveState({ kind: "idle" });
+    setSubmitState({ kind: "idle" });
+    setResult(null);
+    setResultError(null);
+  };
+
   const applyAttempt = async (
     remoteSet: TrainingSet,
-    attempt: RemoteAttempt
+    attempt: RemoteAttempt,
+    client: ApiClient
   ) => {
     setAttemptId(attempt.id);
     setAttemptStatus(attempt.status);
@@ -184,6 +224,7 @@ export default function App() {
     setSubmitState({ kind: "idle" });
     setResult(null);
     setResultError(null);
+    setTrainingSet(remoteSet);
 
     setCurrentTaskId(previous => {
       if (previous && remoteSet.tasks.some(task => task.id === previous)) {
@@ -199,94 +240,127 @@ export default function App() {
 
     if (attempt.status === "submitted") {
       try {
-        const remoteResult = await getResult(attempt.id);
+        const remoteResult = await client.getResult(attempt.id);
         setResult(remoteResult);
       } catch (error) {
         setResultError(toApiMessage(error));
       }
     }
-
-    setLoadState({ kind: "ready" });
   };
 
-  const load = async (mode: "restore" | "new") => {
-    setLoadState({ kind: "loading" });
-    setNotice(null);
-    setResult(null);
-    setResultError(null);
-    setSubmitState({ kind: "idle" });
-    setSaveState({ kind: "idle" });
-    setView("editing");
-
-    try {
-      const remoteSet = await fetchSet(TRAINING_SET_ID);
-      setTrainingSet(remoteSet);
-
-      let storedId: string | null = null;
-
-      if (mode === "restore") {
-        const stored = readAttemptId();
-
-        if (!stored.ok) {
-          setNotice(
-            "Не удалось прочитать идентификатор попытки из localStorage. Будет создана новая попытка."
-          );
-        } else if (stored.value) {
-          storedId = stored.value;
-        }
-      }
-
-      if (storedId) {
-        try {
-          const attempt = await getAttempt(storedId);
-          await applyAttempt(remoteSet, attempt);
-          setNotice("Попытка восстановлена с сервера.");
-          return;
-        } catch (error) {
-          if (error instanceof ApiRequestError && error.status === 404) {
-            removeAttemptId();
-            setAttemptId(null);
-            setAttemptStatus("in-progress");
-            setAnswers([]);
-            setServerAnswers([]);
-            setResult(null);
-            setLoadState({
-              kind: "missing",
-              message:
-                "Сервер не нашёл сохранённую попытку. Скорее всего, сервер был перезапущен, а попытки хранятся только в памяти. Подтверждённое состояние восстановить нельзя.",
-            });
-            return;
-          }
-
-          throw error;
-        }
-      }
-
-      const attempt = await createAttempt(TRAINING_SET_ID);
-      const stored = writeAttemptId(attempt.id);
-
-      if (!stored.ok) {
-        setNotice(
-          "Не удалось сохранить идентификатор попытки. После перезагрузки будет создана новая."
-        );
-      }
-
-      await applyAttempt(remoteSet, attempt);
-    } catch (error) {
-      setLoadState({ kind: "error", message: toApiMessage(error) });
+  const openAttempt = async (
+    attempt: RemoteAttempt,
+    sets: SetSummary[],
+    client: ApiClient
+  ) => {
+    if (!attempt.tasks || attempt.tasks.length === 0) {
+      throw new Error("Сервер не вернул задания выбранного модуля.");
     }
+
+    await applyAttempt(
+      trainingSetFromAttempt(attempt, sets),
+      attempt,
+      client
+    );
   };
 
-  useEffect(() => {
-    if (didLoadRef.current) {
+  const handleConnect = async ({ apiUrl, accessCode }: ConnectionInput) => {
+    const normalized = normalizeApiBaseUrl(apiUrl);
+
+    if (!normalized.ok) {
+      setConnectError(normalized.message);
       return;
     }
 
-    didLoadRef.current = true;
-    void load("restore");
-    // Загрузка нужна ровно один раз при монтировании.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (accessCode.trim() === "") {
+      setConnectError("Введите код доступа.");
+      return;
+    }
+
+    const client = createApiClient({
+      baseUrl: normalized.value,
+      accessCode,
+    });
+
+    setConnectState("connecting");
+    setConnectError(null);
+    setCatalogError(null);
+
+    try {
+      const catalog = await client.fetchAvailableSets();
+
+      if (catalog.sets.length === 0) {
+        setConnectError("На сервере нет доступных модулей.");
+        return;
+      }
+
+      let restored: RemoteAttempt | null = null;
+      let restoreError: string | null = null;
+
+      if (catalog.currentAttemptId) {
+        try {
+          restored = await client.getAttempt(catalog.currentAttemptId);
+        } catch (error) {
+          restoreError = `Не удалось восстановить текущую попытку: ${toApiMessage(
+            error
+          )}`;
+        }
+      }
+
+      clientRef.current = client;
+      setConnectedConfig({
+        baseUrl: normalized.value,
+        accessCode: accessCode.trim(),
+      });
+      setAvailableSets(catalog.sets);
+      resetAttemptState();
+
+      if (restored) {
+        try {
+          await openAttempt(restored, catalog.sets, client);
+        } catch (error) {
+          setCatalogError(toApiMessage(error));
+        }
+      }
+
+      if (restoreError) {
+        setCatalogError(restoreError);
+      }
+    } catch (error) {
+      setConnectError(toApiMessage(error));
+    } finally {
+      setConnectState("idle");
+    }
+  };
+
+  const handleStartSet = async (setId: string) => {
+    const client = clientRef.current;
+
+    if (!client || !availableSets) {
+      return;
+    }
+
+    setStartingSetId(setId);
+    setCatalogError(null);
+
+    try {
+      const attempt = await client.createAttempt(setId);
+      await openAttempt(attempt, availableSets, client);
+    } catch (error) {
+      setCatalogError(toApiMessage(error));
+    } finally {
+      setStartingSetId(null);
+    }
+  };
+
+  const handleChangeServer = () => {
+    clientRef.current = null;
+    setConnectedConfig(null);
+    setAvailableSets(null);
+    setConnectError(null);
+    setCatalogError(null);
+    resetAttemptState();
+  };
 
   const tasks = trainingSet?.tasks ?? [];
   const currentIndex = currentTaskId
@@ -375,7 +449,9 @@ export default function App() {
   };
 
   const performSave = async (taskId: TaskId, answer: Answer) => {
-    if (!attemptId) {
+    const client = clientRef.current;
+
+    if (!attemptId || !client) {
       setSaveState({
         kind: "error",
         taskId,
@@ -388,7 +464,7 @@ export default function App() {
     setSaveState({ kind: "saving", taskId, action: "save" });
 
     try {
-      const updated = await putAnswer(attemptId, answer);
+      const updated = await client.putAnswer(attemptId, answer);
       setServerAnswers(updated.answers);
       setAnswers(previous => {
         const localNow = findAnswer(previous, taskId);
@@ -415,7 +491,9 @@ export default function App() {
   };
 
   const performClear = async (taskId: TaskId) => {
-    if (!attemptId) {
+    const client = clientRef.current;
+
+    if (!attemptId || !client) {
       setSaveState({
         kind: "error",
         taskId,
@@ -428,7 +506,7 @@ export default function App() {
     setSaveState({ kind: "saving", taskId, action: "clear" });
 
     try {
-      const updated = await deleteAnswer(attemptId, taskId);
+      const updated = await client.deleteAnswer(attemptId, taskId);
       setServerAnswers(updated.answers);
       setAnswers(previous =>
         previous.filter(answer => answer.taskId !== taskId)
@@ -487,7 +565,9 @@ export default function App() {
   };
 
   const handleSubmit = async () => {
-    if (!attemptId || submitState.kind === "submitting") {
+    const client = clientRef.current;
+
+    if (!attemptId || !client || submitState.kind === "submitting") {
       return;
     }
 
@@ -529,7 +609,7 @@ export default function App() {
     setSubmitState({ kind: "submitting" });
 
     try {
-      const remoteResult = await submitAttempt(attemptId);
+      const remoteResult = await client.submitAttempt(attemptId);
       setResult(remoteResult);
       setAttemptStatus("submitted");
       setView("editing");
@@ -538,7 +618,7 @@ export default function App() {
     } catch (error) {
       if (error instanceof ApiRequestError && error.status === 409) {
         try {
-          const remoteResult = await getResult(attemptId);
+          const remoteResult = await client.getResult(attemptId);
           setResult(remoteResult);
           setAttemptStatus("submitted");
           setView("editing");
@@ -561,14 +641,16 @@ export default function App() {
   };
 
   const loadResult = async () => {
-    if (!attemptId) {
+    const client = clientRef.current;
+
+    if (!attemptId || !client) {
       return;
     }
 
     setResultError(null);
 
     try {
-      const remoteResult = await getResult(attemptId);
+      const remoteResult = await client.getResult(attemptId);
       setResult(remoteResult);
     } catch (error) {
       setResultError(toApiMessage(error));
@@ -576,17 +658,10 @@ export default function App() {
   };
 
   const handleNewAttempt = () => {
-    void load("new");
+    if (trainingSet) {
+      void handleStartSet(trainingSet.id);
+    }
   };
-
-  const noticeBanner = notice && (
-    <div className="storage-notice" role="status">
-      <p>{notice}</p>
-      <button type="button" onClick={() => setNotice(null)}>
-        Скрыть
-      </button>
-    </div>
-  );
 
   const demoControls = (
     <details className="demo-controls">
@@ -636,60 +711,60 @@ export default function App() {
     return null;
   };
 
-  if (loadState.kind === "loading") {
+  if (!connectedConfig) {
     return (
-      <main>
-        <header>
-          <h1>Тренажёр</h1>
-        </header>
-        <p role="status">Загрузка модуля и попытки...</p>
-      </main>
+      <ConnectionScreen
+        connecting={connectState === "connecting"}
+        error={connectError}
+        onConnect={input => void handleConnect(input)}
+      />
     );
   }
 
-  if (loadState.kind === "missing") {
+  if (!trainingSet) {
     return (
       <main>
         <header>
-          <h1>Тренажёр</h1>
+          <h1>Доступные модули</h1>
+          <p className="muted">Сервер: {connectedConfig.baseUrl}</p>
         </header>
 
-        <div className="request-error" role="alert">
-          <p>{loadState.message}</p>
-          <div className="request-actions">
-            <button type="button" onClick={() => void load("new")}>
-              Начать новую попытку
-            </button>
+        {catalogError && (
+          <div className="request-error" role="alert">
+            <p>{catalogError}</p>
           </div>
-        </div>
+        )}
 
-        {demoControls}
-      </main>
-    );
-  }
+        {availableSets ? (
+          <ul className="set-list">
+            {availableSets.map(set => (
+              <li key={set.id}>
+                <article className="set-card" aria-label={set.title}>
+                  <h2>{set.title}</h2>
+                  <p>{taskCountLabel(set.taskCount)}</p>
+                  <button
+                    type="button"
+                    onClick={() => void handleStartSet(set.id)}
+                    disabled={startingSetId !== null}
+                  >
+                    {startingSetId === set.id ? "Запуск..." : "Начать"}
+                  </button>
+                </article>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p role="status">Загрузка модулей...</p>
+        )}
 
-  if (loadState.kind === "error" || !trainingSet) {
-    const message =
-      loadState.kind === "error"
-        ? loadState.message
-        : "Модуль заданий не получен.";
-
-    return (
-      <main>
-        <header>
-          <h1>Тренажёр</h1>
-        </header>
-
-        <div className="request-error" role="alert">
-          <p>Не удалось загрузить данные: {message}</p>
-          <div className="request-actions">
-            <button type="button" onClick={() => void load("restore")}>
-              Повторить
-            </button>
-            <button type="button" onClick={() => void load("new")}>
-              Создать новую попытку
-            </button>
-          </div>
+        <div className="attempt-actions">
+          <button
+            type="button"
+            onClick={handleChangeServer}
+            disabled={startingSetId !== null}
+          >
+            Сменить сервер
+          </button>
         </div>
 
         {demoControls}
@@ -700,12 +775,11 @@ export default function App() {
   if (attemptStatus === "submitted") {
     return (
       <main>
-        {noticeBanner}
-
         <header>
           <h1>{trainingSet.title}</h1>
           <p>Попытка завершена</p>
           {attemptId && <p className="muted">Попытка: {attemptId}</p>}
+          <p className="muted">Сервер: {connectedConfig.baseUrl}</p>
         </header>
 
         {resultError && !result ? (
@@ -764,6 +838,9 @@ export default function App() {
           <button type="button" onClick={handleNewAttempt}>
             Начать новую попытку
           </button>
+          <button type="button" onClick={handleChangeServer}>
+            Сменить сервер
+          </button>
         </div>
 
         {demoControls}
@@ -774,8 +851,6 @@ export default function App() {
   if (view === "review") {
     return (
       <main>
-        {noticeBanner}
-
         <header>
           <h1>{trainingSet.title}</h1>
           <p>Проверка ответов</p>
@@ -783,6 +858,7 @@ export default function App() {
             Прогресс: {progress.filled} / {progress.total}
           </p>
           {attemptId && <p className="muted">Попытка: {attemptId}</p>}
+          <p className="muted">Сервер: {connectedConfig.baseUrl}</p>
         </header>
 
         {unfilledTasks.length > 0 && (
@@ -863,6 +939,9 @@ export default function App() {
           >
             Вернуться к ответам
           </button>
+          <button type="button" onClick={handleChangeServer}>
+            Сменить сервер
+          </button>
         </div>
 
         {demoControls}
@@ -872,8 +951,6 @@ export default function App() {
 
   return (
     <main>
-      {noticeBanner}
-
       <header>
         <h1>{trainingSet.title}</h1>
         <p>
@@ -883,6 +960,7 @@ export default function App() {
           Прогресс: {progress.filled} / {progress.total}
         </p>
         {attemptId && <p className="muted">Попытка: {attemptId}</p>}
+        <p className="muted">Сервер: {connectedConfig.baseUrl}</p>
       </header>
 
       {currentTask ? (
@@ -948,6 +1026,9 @@ export default function App() {
 
         <button type="button" onClick={() => setView("review")}>
           Проверить ответы
+        </button>
+        <button type="button" onClick={handleChangeServer}>
+          Сменить сервер
         </button>
       </div>
 
